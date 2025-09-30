@@ -204,6 +204,21 @@ class TorchtuneService:
                     return prefix
             return model.split("_")[0]
 
+        tensor_parallel_dim = torchtune_args.get("tensor_parallel_dim", 1)
+        tensor_parallel_plan_component = torchtune_args.get(
+            "tensor_parallel_plan_component"
+        )
+        if tensor_parallel_dim > 1 and not tensor_parallel_plan_component:
+            model_name = torchtune_args["model"]
+            if model_name.startswith("qwen"):
+                tensor_parallel_plan_component = (
+                    "art.torchtune.parallelism.qwen_tensor_parallel_plan"
+                )
+            elif model_name.startswith("llama"):
+                tensor_parallel_plan_component = (
+                    "torchtune.models.llama3.base_llama_tp_plan"
+                )
+
         program_and_args = [
             "python",  # Use Python interpreter
             f"{os.path.dirname(torchtune.__file__)}/_cli/tune.py",
@@ -217,7 +232,7 @@ class TorchtuneService:
             f"checkpointer.checkpoint_dir={checkpoint_dir}",
             f"checkpointer.checkpoint_files={checkpoint_files_str}",
             f"checkpointer.model_type={torchtune_args['model_type']}",
-            f"tensor_parallel_dim={torchtune_args.get('tensor_parallel_dim', 1)}",
+            f"tensor_parallel_dim={tensor_parallel_dim}",
             f"context_parallel_dim={torchtune_args.get('context_parallel_dim', 1)}",
             f"output_dir={self.output_dir}",
             "clip_grad_norm=0.1",
@@ -225,6 +240,10 @@ class TorchtuneService:
             "metric_logger.log_dir=null",
             f"enable_activation_offloading={torchtune_args.get('enable_activation_offloading', False)}",
         ]
+        if tensor_parallel_plan_component:
+            program_and_args.append(
+                f"tensor_parallel_plan._component_={tensor_parallel_plan_component}"
+            )
         return await asyncio.subprocess.create_subprocess_exec(
             *program_and_args,
             stdout=asyncio.subprocess.PIPE,

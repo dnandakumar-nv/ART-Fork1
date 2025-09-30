@@ -100,3 +100,4 @@ class TorchtuneArgs(TypedDict, total=False):
     context_parallel_dim: int
     enable_activation_offloading: bool
     async_weight_syncing: bool
+    tensor_parallel_plan_component: str
