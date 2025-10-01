@@ -33,7 +33,6 @@ class TorchtuneService:
     _llm_task: asyncio.Task[AsyncLLM] | None = field(default=None, init=False)
     _train_queue_task: asyncio.Task[asyncio.Queue[dict[str, float]]] | None = field(default=None, init=False)
     _train_process_task: asyncio.Task[asyncio.subprocess.Process] | None = field(default=None, init=False)
-    started_once: bool = False
 
     async def start_openai_server(self, config: dev.OpenAIServerConfig | None) -> None:
         await openai_server_task(
@@ -65,9 +64,6 @@ class TorchtuneService:
         dp = world_size // (tp * cp)
         estimated_gradient_steps = math.ceil(estimated_gradient_steps / dp)
 
-        # Yield initial result immediately to prevent ASGI timeout
-        yield {"num_gradient_steps": estimated_gradient_steps, "status": "starting"}
-
         llm = await self.llm
         pids_path = f"{self.output_dir}/pids.txt"
         # reset the pids file
@@ -89,10 +85,6 @@ class TorchtuneService:
                 profile=verbose,
             )
         )
-
-        # Yield status that we're waiting for workers to sleep
-        yield {"num_gradient_steps": estimated_gradient_steps, "status": "waiting_for_sleep"}
-
         # wait for the workers to write their pids twice, indicating that they are asleep
         while True:
             pids = Counter(open(pids_path).read().splitlines())
@@ -100,10 +92,6 @@ class TorchtuneService:
                 break
             await asyncio.sleep(0.25)
         self._is_sleeping = True
-
-        # Yield that sleep is complete
-        yield {"num_gradient_steps": estimated_gradient_steps, "status": "sleep_complete"}
-
         # acquire the train process and queue
         train_process = await self.train_process
         train_queue = await self.train_queue
@@ -122,7 +110,7 @@ class TorchtuneService:
         # Use estimated steps as initial value
         expected_steps = estimated_gradient_steps
 
-        # Yield that training is started
+        # Yield initial result to prevent ASGI timeout
         yield {"num_gradient_steps": expected_steps, "status": "started"}
 
         # Track consecutive timeouts to detect if torchtune is not outputting metrics
