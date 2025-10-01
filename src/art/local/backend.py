@@ -62,13 +62,7 @@ from .service import ModelService
 
 
 class LocalBackend(Backend):
-    def __init__(
-        self,
-        *,
-        in_process: bool = False,
-        path: str | None = None,
-        openai_port: int = 8000,
-    ) -> None:
+    def __init__(self, *, in_process: bool = False, path: str | None = None) -> None:
         """
         Initializes a local, directory-based Backend interface at the given path.
 
@@ -79,10 +73,8 @@ class LocalBackend(Backend):
         Args:
             in_process: Whether to run the local service in-process.
             path: The path to the local directory. Defaults to "{repo_root}/.art".
-            openai_port: Default port for the OpenAI-compatible endpoint.
         """
         self._in_process = in_process
-        self._openai_port = openai_port
         self._path = path or get_default_art_path()
         os.makedirs(self._path, exist_ok=True)
 
@@ -244,18 +236,6 @@ class LocalBackend(Backend):
         # Non-trainable models do not have checkpoints/steps; default to 0
         return 0
 
-    async def _set_temperature(
-        self, model: TrainableModel, temperature: float
-    ) -> None:
-        service = await self._get_service(model)
-        await service.set_temperature(temperature)
-
-    async def _set_temperature(
-        self, model: TrainableModel, temperature: float
-    ) -> None:
-        service = await self._get_service(model)
-        await service.set_temperature(temperature)
-
     async def _delete_checkpoints(
         self,
         model: TrainableModel,
@@ -289,15 +269,10 @@ class LocalBackend(Backend):
         config: dev.OpenAIServerConfig | None = None,
     ) -> tuple[str, str]:
         service = await self._get_service(model)
+        await service.start_openai_server(config=config)
+        server_args = (config or {}).get("server_args", {})
 
-        cfg = dict(config or {})
-        server_args = dict(cfg.get("server_args", {}))
-        server_args.setdefault("port", self._openai_port)
-        cfg["server_args"] = server_args
-
-        await service.start_openai_server(config=cfg)
-
-        base_url = f"http://{server_args.get('host', '0.0.0.0')}:{server_args['port']}/v1"
+        base_url = f"http://{server_args.get('host', '0.0.0.0')}:{server_args.get('port', 8000)}/v1"
         api_key = server_args.get("api_key", None) or "default"
 
         def done_callback(_: asyncio.Task[None]) -> None:
@@ -348,7 +323,7 @@ class LocalBackend(Backend):
                             model=model_name,
                             timeout=timeout,
                         )
-                        # Health check successful, continue monitoring
+                        # get the completion response, exit the loop
                     except Exception as e:
                         # If the server is sleeping, a failed health check is okay
                         if await self._services[model_name].vllm_engine_is_sleeping():
@@ -524,18 +499,10 @@ class LocalBackend(Backend):
         pbar.close()
         if verbose:
             print("Logging metrics...")
-        # Average only numeric metrics; ignore any non-numeric fields that may
-        # appear in streamed results (e.g., status strings)
-        data: dict[str, float] = {}
-        all_keys = {k for d in results for k in d}
-        for k in all_keys:
-            numeric_values = [
-                v
-                for v in (d.get(k) for d in results)
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-            ]
-            if numeric_values:
-                data[k] = float(sum(numeric_values)) / float(len(numeric_values))
+        data = {
+            k: sum(d.get(k, 0) for d in results) / sum(1 for d in results if k in d)
+            for k in {k for d in results for k in d}
+        }
         # Add group counting metrics
         data["num_groups_submitted"] = num_groups_submitted
         data["num_groups_trainable"] = num_groups_trainable
