@@ -31,30 +31,12 @@ class TorchtuneService:
     output_dir: str
     _is_sleeping: bool = field(default=False, init=False)
     _llm_task: asyncio.Task[AsyncLLM] | None = field(default=None, init=False)
-    _train_queue_task: asyncio.Task[asyncio.Queue[dict[str, float]]] | None = field(
-        default=None, init=False
-    )
-    _train_process_task: asyncio.Task[asyncio.subprocess.Process] | None = field(
-        default=None, init=False
-    )
-    _openai_server_task: asyncio.Task[None] | None = field(
-        default=None, init=False
-    )
+    _train_queue_task: asyncio.Task[asyncio.Queue[dict[str, float]]] | None = field(default=None, init=False)
+    _train_process_task: asyncio.Task[asyncio.subprocess.Process] | None = field(default=None, init=False)
+    started_once: bool = False
 
-    async def start_openai_server(
-            self, config: dev.OpenAIServerConfig | None
-    ) -> None:
-        # Cancel previous server task if it exists
-        if self._openai_server_task:
-            self._openai_server_task.cancel()
-            try:
-                await self._openai_server_task
-            except asyncio.CancelledError:
-                pass
-            self._openai_server_task = None
-
-        # Start new server task
-        self._openai_server_task = await openai_server_task(
+    async def start_openai_server(self, config: dev.OpenAIServerConfig | None) -> None:
+        await openai_server_task(
             engine=await self.llm,
             config=dev.get_openai_server_config(
                 model_name=self.model_name,
@@ -83,6 +65,9 @@ class TorchtuneService:
         dp = world_size // (tp * cp)
         estimated_gradient_steps = math.ceil(estimated_gradient_steps / dp)
 
+        # Yield initial result immediately to prevent ASGI timeout
+        yield {"num_gradient_steps": estimated_gradient_steps, "status": "starting"}
+
         llm = await self.llm
         pids_path = f"{self.output_dir}/pids.txt"
         # reset the pids file
@@ -104,6 +89,10 @@ class TorchtuneService:
                 profile=verbose,
             )
         )
+
+        # Yield status that we're waiting for workers to sleep
+        yield {"num_gradient_steps": estimated_gradient_steps, "status": "waiting_for_sleep"}
+
         # wait for the workers to write their pids twice, indicating that they are asleep
         while True:
             pids = Counter(open(pids_path).read().splitlines())
@@ -111,6 +100,10 @@ class TorchtuneService:
                 break
             await asyncio.sleep(0.25)
         self._is_sleeping = True
+
+        # Yield that sleep is complete
+        yield {"num_gradient_steps": estimated_gradient_steps, "status": "sleep_complete"}
+
         # acquire the train process and queue
         train_process = await self.train_process
         train_queue = await self.train_queue
@@ -129,7 +122,7 @@ class TorchtuneService:
         # Use estimated steps as initial value
         expected_steps = estimated_gradient_steps
 
-        # Yield initial result to prevent ASGI timeout
+        # Yield that training is started
         yield {"num_gradient_steps": expected_steps, "status": "started"}
 
         # Track consecutive timeouts to detect if torchtune is not outputting metrics
@@ -145,7 +138,7 @@ class TorchtuneService:
                 done, pending = await asyncio.wait(
                     [queue_task, process_task],
                     return_when=asyncio.FIRST_COMPLETED,
-                    timeout=600,
+                    timeout=240.0,
                 )
             except asyncio.TimeoutError:
                 # Both tasks are still pending after timeout
@@ -250,15 +243,13 @@ class TorchtuneService:
             "engine_args", {}
         ).setdefault("override_generation_config", {})
         override_generation_config["temperature"] = temperature
-        # Only restart the server if it's already running
-        if self._openai_server_task:
-            await self.start_openai_server(
-                dev.OpenAIServerConfig(
-                    engine_args=dev.EngineArgs(
-                        override_generation_config={"temperature": temperature}
-                    )
+        await self.start_openai_server(
+            dev.OpenAIServerConfig(
+                engine_args=dev.EngineArgs(
+                    override_generation_config={"temperature": temperature}
                 )
             )
+        )
 
     async def update_worker_weights(
             self, llm: AsyncLLM, weights_path: str, profile: bool
@@ -290,26 +281,20 @@ class TorchtuneService:
     def llm(self) -> asyncio.Task[AsyncLLM]:
         if self._llm_task is None:
             self._llm_task = asyncio.create_task(
-                get_llm(
-                    AsyncEngineArgs(**self.config.get("engine_args", {}))  # type: ignore
-                )
+                get_llm(AsyncEngineArgs(**self.config.get("engine_args", {})))  # type: ignore
             )
         return self._llm_task
 
     @property
     def train_queue(self) -> asyncio.Task[asyncio.Queue[dict[str, float]]]:
         if self._train_queue_task is None:
-            self._train_queue_task = asyncio.create_task(
-                self.get_train_queue()
-            )
+            self._train_queue_task = asyncio.create_task(self.get_train_queue())
         return self._train_queue_task
 
     @property
     def train_process(self) -> asyncio.Task[asyncio.subprocess.Process]:
         if self._train_process_task is None:
-            self._train_process_task = asyncio.create_task(
-                self.get_train_process()
-            )
+            self._train_process_task = asyncio.create_task(self.get_train_process())
         return self._train_process_task
 
     async def get_train_process(self) -> asyncio.subprocess.Process:
