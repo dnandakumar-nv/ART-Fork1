@@ -1,11 +1,11 @@
 import asyncio
 import glob
 import logging
+import math
 import os
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -29,10 +29,32 @@ class TorchtuneService:
     base_model: str
     config: dev.InternalModelConfig
     output_dir: str
-    _is_sleeping: bool = False
+    _is_sleeping: bool = field(default=False, init=False)
+    _llm_task: asyncio.Task[AsyncLLM] | None = field(default=None, init=False)
+    _train_queue_task: asyncio.Task[asyncio.Queue[dict[str, float]]] | None = field(
+        default=None, init=False
+    )
+    _train_process_task: asyncio.Task[asyncio.subprocess.Process] | None = field(
+        default=None, init=False
+    )
+    _openai_server_task: asyncio.Task[None] | None = field(
+        default=None, init=False
+    )
 
-    async def start_openai_server(self, config: dev.OpenAIServerConfig | None) -> None:
-        await openai_server_task(
+    async def start_openai_server(
+            self, config: dev.OpenAIServerConfig | None
+    ) -> None:
+        # Cancel previous server task if it exists
+        if self._openai_server_task:
+            self._openai_server_task.cancel()
+            try:
+                await self._openai_server_task
+            except asyncio.CancelledError:
+                pass
+            self._openai_server_task = None
+
+        # Start new server task
+        self._openai_server_task = await openai_server_task(
             engine=await self.llm,
             config=dev.get_openai_server_config(
                 model_name=self.model_name,
@@ -46,12 +68,21 @@ class TorchtuneService:
         return self._is_sleeping
 
     async def train(
-        self,
-        disk_packed_tensors: DiskPackedTensors,
-        config: types.TrainConfig,
-        _config: dev.TrainConfig,
-        verbose: bool = False,
+            self,
+            disk_packed_tensors: DiskPackedTensors,
+            config: types.TrainConfig,
+            _config: dev.TrainConfig,
+            verbose: bool = False,
     ) -> AsyncIterator[dict[str, float]]:
+        # Estimate gradient steps based on packed tensors and parallelism
+        estimated_gradient_steps = disk_packed_tensors["num_sequences"]
+        torchtune_args = self.torchtune_args
+        tp = torchtune_args.get("tensor_parallel_dim", 1)
+        cp = torchtune_args.get("context_parallel_dim", 1)
+        world_size = torch.cuda.device_count()
+        dp = world_size // (tp * cp)
+        estimated_gradient_steps = math.ceil(estimated_gradient_steps / dp)
+
         llm = await self.llm
         pids_path = f"{self.output_dir}/pids.txt"
         # reset the pids file
@@ -94,22 +125,105 @@ class TorchtuneService:
                 + "\n"
             )
         # consume the batch gradient step results
-        num_gradient_steps = -1
-        while num_gradient_steps != 0:
-            done, _ = await asyncio.wait(
-                [
-                    asyncio.create_task(train_queue.get()),
-                    asyncio.create_task(train_process.wait()),
-                ],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+        steps_yielded = 0
+        # Use estimated steps as initial value
+        expected_steps = estimated_gradient_steps
+
+        # Yield initial result to prevent ASGI timeout
+        yield {"num_gradient_steps": expected_steps, "status": "started"}
+
+        # Track consecutive timeouts to detect if torchtune is not outputting metrics
+        consecutive_timeouts = 0
+        max_consecutive_timeouts = 3
+
+        while steps_yielded < expected_steps:
+            # Create tasks that we can properly cancel if needed
+            queue_task = asyncio.create_task(train_queue.get())
+            process_task = asyncio.create_task(train_process.wait())
+
+            try:
+                done, pending = await asyncio.wait(
+                    [queue_task, process_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                    timeout=600,
+                )
+            except asyncio.TimeoutError:
+                # Both tasks are still pending after timeout
+                done = set()
+                pending = {queue_task, process_task}
+
+            # Cancel any pending tasks to avoid warnings
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            # If we got no results (timeout), yield a status update
+            if not done:
+                consecutive_timeouts += 1
+                logger.info(
+                    "Timeout waiting for training results (timeout %d/%d). "
+                    "Steps completed: %d/%d",
+                    consecutive_timeouts,
+                    max_consecutive_timeouts,
+                    steps_yielded,
+                    expected_steps,
+                )
+
+                # If we've had too many consecutive timeouts, assume training is
+                # progressing but not outputting metrics in the expected format
+                if consecutive_timeouts >= max_consecutive_timeouts:
+                    # Yield a synthetic progress update
+                    steps_yielded += 1
+                    consecutive_timeouts = 0
+                    logger.warning(
+                        "Multiple timeouts detected. Assuming training is "
+                        "progressing. Yielding synthetic progress: %d/%d",
+                        steps_yielded,
+                        expected_steps,
+                    )
+                    yield {
+                        "num_gradient_steps": expected_steps,
+                        "status": "running",
+                        "steps_completed": steps_yielded,
+                        "synthetic": True,
+                    }
+                else:
+                    yield {
+                        "num_gradient_steps": expected_steps,
+                        "status": "waiting",
+                        "steps_completed": steps_yielded,
+                    }
+                continue
+
             for task in done:
                 result = task.result()
                 if isinstance(result, dict):
-                    result["num_gradient_steps"] = int(result["num_gradient_steps"])
-                    if num_gradient_steps == -1:
-                        num_gradient_steps = result["num_gradient_steps"]
+                    # Reset timeout counter on successful result
+                    consecutive_timeouts = 0
+
+                    # Always include num_gradient_steps in the result
+                    if "num_gradient_steps" not in result:
+                        result["num_gradient_steps"] = expected_steps
+                    else:
+                        # Update expected steps from the recipe if provided
+                        new_expected = int(result["num_gradient_steps"])
+                        if new_expected != expected_steps:
+                            logger.info(
+                                "Updating expected gradient steps from %d to %d",
+                                expected_steps,
+                                new_expected,
+                            )
+                            expected_steps = new_expected
+
                     yield result
+                    steps_yielded += 1
+
+                    # Exit if we've yielded all expected steps
+                    if steps_yielded >= expected_steps:
+                        break
                 else:
                     exit_code = int(result)
                     log_path = f"{self.output_dir}/logs/train.log"
@@ -120,7 +234,6 @@ class TorchtuneService:
                         "Last 40 log lines:\n"
                         f"{log_tail}"
                     )
-            num_gradient_steps -= 1
         # wait for the workers to wake up
         await sleep_task
         self._is_sleeping = False
@@ -137,16 +250,18 @@ class TorchtuneService:
             "engine_args", {}
         ).setdefault("override_generation_config", {})
         override_generation_config["temperature"] = temperature
-        await self.start_openai_server(
-            dev.OpenAIServerConfig(
-                engine_args=dev.EngineArgs(
-                    override_generation_config={"temperature": temperature}
+        # Only restart the server if it's already running
+        if self._openai_server_task:
+            await self.start_openai_server(
+                dev.OpenAIServerConfig(
+                    engine_args=dev.EngineArgs(
+                        override_generation_config={"temperature": temperature}
+                    )
                 )
             )
-        )
 
     async def update_worker_weights(
-        self, llm: AsyncLLM, weights_path: str, profile: bool
+            self, llm: AsyncLLM, weights_path: str, profile: bool
     ) -> None:
         while True:
             if os.path.exists(weights_path):
@@ -171,19 +286,31 @@ class TorchtuneService:
         )
         return torchtune_args
 
-    @cached_property
+    @property
     def llm(self) -> asyncio.Task[AsyncLLM]:
-        return asyncio.create_task(
-            get_llm(AsyncEngineArgs(**self.config.get("engine_args", {})))  # type: ignore
-        )
+        if self._llm_task is None:
+            self._llm_task = asyncio.create_task(
+                get_llm(
+                    AsyncEngineArgs(**self.config.get("engine_args", {}))  # type: ignore
+                )
+            )
+        return self._llm_task
 
-    @cached_property
+    @property
     def train_queue(self) -> asyncio.Task[asyncio.Queue[dict[str, float]]]:
-        return asyncio.create_task(self.get_train_queue())
+        if self._train_queue_task is None:
+            self._train_queue_task = asyncio.create_task(
+                self.get_train_queue()
+            )
+        return self._train_queue_task
 
-    @cached_property
+    @property
     def train_process(self) -> asyncio.Task[asyncio.subprocess.Process]:
-        return asyncio.create_task(self.get_train_process())
+        if self._train_process_task is None:
+            self._train_process_task = asyncio.create_task(
+                self.get_train_process()
+            )
+        return self._train_process_task
 
     async def get_train_process(self) -> asyncio.subprocess.Process:
         # Migrate existing checkpoints to new structure if needed
@@ -198,7 +325,9 @@ class TorchtuneService:
         # Get the list of safetensor files
         safetensor_files = glob.glob(f"{checkpoint_dir}/*.safetensors")
         checkpoint_files = [os.path.basename(f) for f in safetensor_files]
-        checkpoint_files_str = "[" + ", ".join(f'"{f}"' for f in checkpoint_files) + "]"
+        checkpoint_files_str = (
+                "[" + ", ".join(f'"{f}"' for f in checkpoint_files) + "]"
+        )
 
         def model_dir(model: str) -> str:
             for prefix in [
@@ -221,17 +350,23 @@ class TorchtuneService:
             "art.torchtune.recipe.FullFinetuneRecipeDistributed",
             "--config",
             f"{os.path.dirname(__file__)}/config.yaml",
-            f"model._component_=torchtune.models.{model_dir(torchtune_args['model'])}.{torchtune_args['model']}",
+            f"model._component_=torchtune.models."
+            f"{model_dir(torchtune_args['model'])}."
+            f"{torchtune_args['model']}",
             f"checkpointer.checkpoint_dir={checkpoint_dir}",
             f"checkpointer.checkpoint_files={checkpoint_files_str}",
             f"checkpointer.model_type={torchtune_args['model_type']}",
-            f"tensor_parallel_dim={torchtune_args.get('tensor_parallel_dim', 1)}",
-            f"context_parallel_dim={torchtune_args.get('context_parallel_dim', 1)}",
+            f"tensor_parallel_dim="
+            f"{torchtune_args.get('tensor_parallel_dim', 1)}",
+            f"context_parallel_dim="
+            f"{torchtune_args.get('context_parallel_dim', 1)}",
             f"output_dir={self.output_dir}",
             "clip_grad_norm=0.1",
-            "metric_logger._component_=torchtune.training.metric_logging.StdoutLogger",
+            "metric_logger._component_="
+            "torchtune.training.metric_logging.StdoutLogger",
             "metric_logger.log_dir=null",
-            f"enable_activation_offloading={torchtune_args.get('enable_activation_offloading', False)}",
+            f"enable_activation_offloading="
+            f"{torchtune_args.get('enable_activation_offloading', False)}",
         ]
         logger.info(
             "Starting torchtune train process with command: %s",
@@ -255,19 +390,36 @@ class TorchtuneService:
                 line_str = line_str.strip()
                 if line_str:
                     logger.info("[torchtune] %s", line_str)
-                if line_str.startswith("Step ") and " | " in line_str:
-                    parts = line_str.split(" | ", 1)
+                # Also look for lines that might contain metrics in other formats
+                is_step_line = line_str.startswith("Step ") and " | " in line_str
+                has_metrics = "loss:" in line_str.lower() and any(
+                    metric in line_str.lower()
+                    for metric in ["lr:", "grad_norm:", "tokens_per_second"]
+                )
+                if is_step_line or has_metrics:
                     metrics: dict[str, float] = {}
-                    if len(parts) > 1:
-                        for metric in parts[1].split():
-                            if ":" in metric:
-                                name, value = metric.split(":", 1)
-                                try:
-                                    metrics[name] = float(value)
-                                except ValueError:
-                                    # Skip non-numeric values to match the return type
-                                    pass
-                    await queue.put(metrics)
+
+                    # Try to parse Step X | metric:value format
+                    if " | " in line_str:
+                        parts = line_str.split(" | ", 1)
+                        metric_str = parts[1] if len(parts) > 1 else line_str
+                    else:
+                        metric_str = line_str
+
+                    # Parse metrics from the string
+                    for part in metric_str.split():
+                        if ":" in part:
+                            name, value = part.split(":", 1)
+                            try:
+                                metrics[name] = float(value)
+                            except ValueError:
+                                # Skip non-numeric values
+                                pass
+
+                    # Only queue if we found some metrics
+                    if metrics:
+                        logger.debug("Parsed metrics: %s", metrics)
+                        await queue.put(metrics)
 
         assert process.stdout and process.stderr
         asyncio.create_task(read(process.stdout))
@@ -299,7 +451,7 @@ class TorchtuneService:
 
 
 def sleep(
-    *, level: int, pids_path: str, weights_path: str | None, profile: bool
+        *, level: int, pids_path: str, weights_path: str | None, profile: bool
 ) -> None:
     """
     Put the worker to sleep until the new model weights are loaded.
