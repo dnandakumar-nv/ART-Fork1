@@ -6,6 +6,8 @@ from typing import Generator, cast
 
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
+from openai.types.chat.chat_completion import Choice
+
 from ..trajectories import History, TrajectoryGroup, get_messages
 
 
@@ -115,12 +117,28 @@ def tokenize_trajectory(
     """
     Tokenizes a trajectory and returns a TokenizedResult.
     """
-    # Find the index of the last assistant message
-    last_assistant_index = -1
-    for i, message_or_choice in enumerate(history.messages_and_choices):
+    normalized_messages_and_choices = []
+    for message_or_choice in history.messages_and_choices:
         if (
             isinstance(message_or_choice, dict)
-            and message_or_choice["role"] == "assistant"
+            and "role" not in message_or_choice
+            and "message" in message_or_choice
+        ):
+            try:
+                message_or_choice = Choice(**message_or_choice)
+            except Exception:
+                pass
+        normalized_messages_and_choices.append(message_or_choice)
+
+    # Find the index of the last assistant message
+    last_assistant_index = -1
+    for i, message_or_choice in enumerate(normalized_messages_and_choices):
+        role = None
+        if isinstance(message_or_choice, dict):
+            role = message_or_choice.get("role")
+        if (
+            isinstance(message_or_choice, dict)
+            and role == "assistant"
             and allow_training_without_logprobs
         ):
             last_assistant_index = i
@@ -131,7 +149,7 @@ def tokenize_trajectory(
     # If there are no trainable assistant messages, return None
     if last_assistant_index == -1:
         return None
-    messages_and_choices = history.messages_and_choices[: last_assistant_index + 1]
+    messages_and_choices = normalized_messages_and_choices[: last_assistant_index + 1]
     messages = get_messages(messages_and_choices)
     chat = cast(
         str,
@@ -157,16 +175,16 @@ def tokenize_trajectory(
         tokenizer.apply_chat_template(
             cast(
                 list[dict],
-                [
-                    (
-                        message_or_choice
-                        if isinstance(message_or_choice, dict)
-                        and not message_or_choice["role"] == "assistant"
-                        else {
-                            "role": "assistant",
-                            "content": sentinal_token,
-                        }
-                    )
+                    [
+                        (
+                            message_or_choice
+                            if isinstance(message_or_choice, dict)
+                            and not message_or_choice.get("role") == "assistant"
+                            else {
+                                "role": "assistant",
+                                "content": sentinal_token,
+                            }
+                        )
                     for message_or_choice in messages_and_choices
                 ],
             ),
@@ -176,10 +194,10 @@ def tokenize_trajectory(
     assistant_mask: list[int] = [0] * len(token_ids)
     logprobs = [float("nan")] * len(token_ids)
     for message_or_choice in messages_and_choices:
-        if (
-            isinstance(message_or_choice, dict)
-            and not message_or_choice["role"] == "assistant"
-        ):
+        role = None
+        if isinstance(message_or_choice, dict):
+            role = message_or_choice.get("role")
+        if isinstance(message_or_choice, dict) and role != "assistant":
             continue
         start = token_ids.index(sentinal_token_id)
         end = start + 1
